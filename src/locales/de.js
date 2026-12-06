@@ -545,7 +545,7 @@ const ui = {
   'sync.passwordCurrent': 'Aktuelles Passwort',
   'sync.passwordNew': 'Neues Passwort',
   'sync.passwordHint':
-    'Mindestens 8 Zeichen. Deine anderen Geräte werden danach abgemeldet, dieses bleibt angemeldet.',
+    'Mindestens 8 Zeichen. Danach sind deine anderen Geräte abgemeldet, auch Prepora, wenn es auf dem Home-Bildschirm liegt. Hier bleibst du angemeldet.',
   'sync.passwordDone': 'Passwort geändert. Deine anderen Geräte sind abgemeldet.',
   'sync.everywhere': 'Auf allen Geräten abmelden',
   'sync.everywhereTitle': 'Auf allen Geräten abmelden?',

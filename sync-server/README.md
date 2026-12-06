@@ -58,7 +58,10 @@ restart does not reset it. To lift a lock at once, stop the server, delete that 
 A sign-in ends after 90 days without use; of more than twenty, the one unused the longest goes. In Volumora under
 Mehr → Backup a person can change their password (the other devices are signed out) or sign out on all devices.
 
-Each place for snapshots keeps at most 500 MB; beyond that the oldest versions go first, the newest always stays.
+Each guess is counted before the password is checked, so guesses sent all at once are held back the same way. An
+IPv6 address counts by its /64. Only the apps in `SNAPSHOT_APPS` get a place for snapshots, so what one account can
+store is bounded by the number of versions kept.
+
 A file the server cannot read (an empty `account.json` after a power cut, a broken `ai.json`) is an error, never
 "missing": nothing is overwritten and no one can register that name again. Look at the server log for such errors.
 

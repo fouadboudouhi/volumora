@@ -209,7 +209,9 @@ export async function signOut({ everywhere = false } = {}) {
       syncNow().catch(() => {})
     );
   const config = syncConfig();
-  if (everywhere) await call(config, '/v1/logout-all', { method: 'POST' });
+  // A server without this answers 404, which `call` lets through: that is no sign-out anywhere.
+  if (everywhere && !(await call(config, '/v1/logout-all', { method: 'POST' })).ok)
+    throw new SyncError('server');
   // From here on, whatever is still running under this sign-in stops before it writes (see inForce).
   if (config?.token) revoked.add(config.token);
   if (config?.username) {
@@ -229,14 +231,16 @@ export async function signOut({ everywhere = false } = {}) {
 // A password of one's own, for instance after the admin set a new one. The server signs out every other device;
 // this one stays signed in.
 export async function changePassword(current, next) {
+  let response;
   try {
-    await call(syncConfig(), '/v1/password', {
+    response = await call(syncConfig(), '/v1/password', {
       method: 'POST',
       body: JSON.stringify({ password: current, newPassword: next }),
     });
   } catch (err) {
     throw err instanceof SyncError && err.code === 'user' ? new SyncError('current') : err;
   }
+  if (!response.ok) throw new SyncError('server');
 }
 
 const snapshot = async () => ({

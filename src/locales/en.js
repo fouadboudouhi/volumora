@@ -556,7 +556,7 @@ const ui = {
   'sync.passwordCurrent': 'Current password',
   'sync.passwordNew': 'New password',
   'sync.passwordHint':
-    'At least 8 characters. Your other devices are signed out afterwards; this one stays signed in.',
+    'At least 8 characters. Afterwards your other devices are signed out, Prepora too when it is on the home screen. Here you stay signed in.',
   'sync.passwordDone': 'Password changed. Your other devices are signed out.',
   'sync.everywhere': 'Sign out on all devices',
   'sync.everywhereTitle': 'Sign out on all devices?',
