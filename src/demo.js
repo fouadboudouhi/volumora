@@ -52,7 +52,7 @@ const json = (status, value, headers = {}) =>
 
 async function answer(path, method) {
   if (path === '/v1/login' || path === '/v1/register') return json(200, { token: 'demo.local' });
-  if (path === '/v1/logout') return json(200, { ok: true });
+  if (['/v1/logout', '/v1/logout-all', '/v1/password'].includes(path)) return json(200, { ok: true });
   if (path === '/v1/me') return json(200, { username: 'demo', admin: false, ai: { available: true } });
   if (path === '/v1/snapshot' && method === 'PUT') return json(200, { version: 'demo' }, { etag: '"demo"' });
   if (path.startsWith('/v1/ai/')) {

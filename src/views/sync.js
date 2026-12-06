@@ -1,10 +1,13 @@
 // Signing in to the optional server copy: a sheet with address, name and password, shared by the backup screen and
 // the first start. New accounts need an invitation from whoever runs the server.
 import { t } from '../i18n.js';
+import { enablePush, forgetPush, pushOff } from '../push.js';
 import { render } from '../render.js';
+import { getSettings } from '../storage.js';
 import {
   DEFAULT_SYNC_URL,
   SyncError,
+  changePassword,
   cleanSyncUrl,
   dataOwner,
   deviceData,
@@ -72,6 +75,8 @@ async function connect(config, decision, done) {
   const outcome = await joinAccount(config, decision);
   // Another account's data was just removed: the app starts over, so nothing of it lingers on screen or in memory.
   if (decision.replace) return location.reload();
+  // Reminders belong to a sign-in: the new one needs its own.
+  if (getSettings().restNotify) enablePush();
   done();
   const said = { uploaded: 'sync.connected', merged: 'sync.merged', waiting: 'sync.waiting' };
   toast(t(said[outcome] || 'sync.restored'));
@@ -154,6 +159,39 @@ export function syncForm({ onDone = () => render(), mode = 'register', close = (
   return box;
 }
 
+// A password of one's own: the current one, then the new one. The other devices are signed out by the server.
+function openPasswordForm() {
+  const box = document.createElement('form');
+  box.className = 'settings-form sync-form';
+  box.noValidate = true;
+  box.innerHTML = `<label><span>${t('sync.passwordCurrent')}</span><input id="pwCurrent" type="password" autocomplete="current-password"></label><label><span>${t('sync.passwordNew')}</span><input id="pwNew" type="password" autocomplete="new-password" minlength="8"></label><p class="muted settings-hint">${t('sync.passwordHint')}</p><p class="ai-error" role="alert" id="pwError" hidden></p><button class="primary full" type="submit" id="pwSave">${t('sync.passwordChange')}</button>`;
+  const close = sheet({ title: t('sync.passwordChange'), content: box });
+  box.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const line = box.querySelector('#pwError');
+    const button = box.querySelector('#pwSave');
+    const current = box.querySelector('#pwCurrent').value;
+    const next = box.querySelector('#pwNew').value;
+    line.hidden = true;
+    if (next.length < 8) {
+      line.textContent = t('sync.error.password');
+      line.hidden = false;
+      return;
+    }
+    button.disabled = true;
+    try {
+      await changePassword(current, next);
+      close?.();
+      toast(t('sync.passwordDone'));
+    } catch (err) {
+      line.textContent = errorText(err);
+      line.hidden = false;
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 export function openSyncForm({ onDone = () => render(), mode = 'login' } = {}) {
   let close = () => {};
   const box = syncForm({ onDone, mode, close: () => close() });
@@ -170,7 +208,7 @@ export function syncSection() {
   return `<section class="list-section sync-on"><h2>${t('sync.title')}</h2><p class="settings-hint">${t('sync.on', { user: esc(config.username || ''), host: esc(new URL(config.url).host) })}</p>${status}<div class="sync-actions">${
     expired
       ? `<button type="button" class="secondary full" id="syncOpen">${t('sync.signInAgain')}</button>`
-      : `<button type="button" class="secondary full" id="syncNow">${t('sync.now')}</button><button type="button" class="secondary full" id="syncLoad">${t('sync.load')}</button>`
+      : `<button type="button" class="secondary full" id="syncNow">${t('sync.now')}</button><button type="button" class="secondary full" id="syncLoad">${t('sync.load')}</button><button type="button" class="text-btn" id="syncChangePassword">${t('sync.passwordChange')}</button><button type="button" class="text-btn" id="syncOffAll">${t('sync.everywhere')}</button>`
   }<button type="button" class="text-btn" id="syncOff">${t('sync.off')}</button></div></section>`;
 }
 
@@ -216,8 +254,33 @@ export function bindSync() {
     if (!ok) return;
     // Signing out uploads what is still waiting first, which can take a moment.
     button.disabled = true;
+    await pushOff();
     const saved = await signOut();
     render();
     if (!saved) infoDialog(t('sync.offUnsavedTitle'), t('sync.offUnsaved'));
+  });
+  document.querySelector('#syncChangePassword')?.addEventListener('click', openPasswordForm);
+  // For a lost phone. The server drops every device's reminders with it.
+  document.querySelector('#syncOffAll')?.addEventListener('click', async (e) => {
+    const button = e.currentTarget;
+    const ok = await confirmDialog({
+      title: t('sync.everywhereTitle'),
+      text: t('sync.everywhereText'),
+      confirmLabel: t('sync.everywhere'),
+      danger: true,
+    });
+    if (!ok) return;
+    button.disabled = true;
+    let saved;
+    try {
+      saved = await signOut({ everywhere: true });
+    } catch (err) {
+      button.disabled = false;
+      return toast(errorText(err));
+    }
+    forgetPush();
+    render();
+    if (!saved) infoDialog(t('sync.offUnsavedTitle'), t('sync.offUnsaved'));
+    else toast(t('sync.everywhereDone'));
   });
 }

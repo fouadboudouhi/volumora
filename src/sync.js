@@ -198,7 +198,9 @@ const atMost = (ms, job) => {
 // remembers whose data it holds, so the next sign-in can tell its own from someone else's. That upload does not
 // happen with a sign-in that has expired and can fail without a connection, so this resolves to whether everything
 // on the device is in the account.
-export async function signOut() {
+// `everywhere` signs out every device of the account, for instance after a phone was lost. Only once the server has
+// done that does this device sign out too; if it could not, it throws and nothing has changed.
+export async function signOut({ everywhere = false } = {}) {
   clearTimeout(timer);
   timer = null;
   if (isSignedIn() && syncConfig().problem !== 'session')
@@ -207,6 +209,9 @@ export async function signOut() {
       syncNow().catch(() => {})
     );
   const config = syncConfig();
+  // A server without this answers 404, which `call` lets through: that is no sign-out anywhere.
+  if (everywhere && !(await call(config, '/v1/logout-all', { method: 'POST' })).ok)
+    throw new SyncError('server');
   // From here on, whatever is still running under this sign-in stops before it writes (see inForce).
   if (config?.token) revoked.add(config.token);
   if (config?.username) {
@@ -219,8 +224,23 @@ export async function signOut() {
   }
   disconnectSync();
   const saved = !config || (await allSaved(config));
-  if (config?.token) await call(config, '/v1/logout', { method: 'POST' }).catch(() => {});
+  if (config?.token && !everywhere) await call(config, '/v1/logout', { method: 'POST' }).catch(() => {});
   return saved;
+}
+
+// A password of one's own, for instance after the admin set a new one. The server signs out every other device;
+// this one stays signed in.
+export async function changePassword(current, next) {
+  let response;
+  try {
+    response = await call(syncConfig(), '/v1/password', {
+      method: 'POST',
+      body: JSON.stringify({ password: current, newPassword: next }),
+    });
+  } catch (err) {
+    throw err instanceof SyncError && err.code === 'user' ? new SyncError('current') : err;
+  }
+  if (!response.ok) throw new SyncError('server');
 }
 
 const snapshot = async () => ({

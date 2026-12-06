@@ -541,12 +541,24 @@ const ui = {
     'Die App versucht vorher noch zu sichern, was offen ist, und sagt dir, wenn das nicht gelingt. Deine Daten bleiben auf diesem Gerät, und was gesichert ist, bleibt auf dem Server. Um die App weiter zu nutzen, musst du dich wieder anmelden. Meldet sich hier ein anderes Konto an, werden die Daten vorher von diesem Gerät entfernt.',
   'sync.offTextExpired':
     'Die Anmeldung ist abgelaufen, deshalb kann die App vorher nichts mehr sichern: Was seit dem letzten Sichern geändert wurde, gibt es nur auf diesem Gerät. Deine Daten bleiben auf diesem Gerät, und was gesichert ist, bleibt auf dem Server. Um die App weiter zu nutzen, musst du dich wieder anmelden. Meldet sich hier ein anderes Konto an, werden die Daten vorher von diesem Gerät entfernt.',
+  'sync.passwordChange': 'Passwort ändern',
+  'sync.passwordCurrent': 'Aktuelles Passwort',
+  'sync.passwordNew': 'Neues Passwort',
+  'sync.passwordHint':
+    'Mindestens 8 Zeichen. Danach sind deine anderen Geräte abgemeldet, auch Prepora, wenn es auf dem Home-Bildschirm liegt. Hier bleibst du angemeldet.',
+  'sync.passwordDone': 'Passwort geändert. Deine anderen Geräte sind abgemeldet.',
+  'sync.everywhere': 'Auf allen Geräten abmelden',
+  'sync.everywhereTitle': 'Auf allen Geräten abmelden?',
+  'sync.everywhereText':
+    'Zum Beispiel, wenn ein Handy verloren ist. Alle Geräte mit diesem Konto, auch dieses, müssen sich danach neu anmelden und bekommen bis dahin keine Erinnerungen mehr. Die App versucht vorher noch zu sichern, was hier offen ist.',
+  'sync.everywhereDone': 'Auf allen Geräten abgemeldet',
   'sync.offUnsavedTitle': 'Nicht alles ist gesichert',
   'sync.offUnsaved':
     'Du bist abgemeldet. Die App konnte vorher nicht mehr alles sichern. Was fehlt, liegt weiter auf diesem Gerät: Melde dich hier wieder an, damit die App es sichern kann.',
   'sync.error.url': 'Bitte trag eine Adresse ein, die mit https beginnt.',
   'sync.error.network': 'Der Server ist gerade nicht erreichbar. Die App versucht es später noch einmal.',
   'sync.error.user': 'Benutzername oder Passwort stimmt nicht.',
+  'sync.error.current': 'Das aktuelle Passwort stimmt nicht.',
   'sync.error.session': 'Die Anmeldung ist abgelaufen. Melde dich bitte neu an.',
   'sync.error.invite': 'Der Einladungscode ist ungültig oder schon verbraucht.',
   'sync.error.taken': 'Diesen Benutzernamen gibt es schon.',

@@ -48,13 +48,26 @@ It is a guess made before the request runs, so set a hard spend limit for the ke
 Sign-in, registration, push and admin calls: 16 KB. Reminders: 256 KB. A Claude request: 8 MB. A snapshot: 64 MB,
 and only from someone signed in. A body over its limit is refused and never kept in memory.
 
-Twenty wrong passwords for one account within an hour lock its sign-in for the rest of that hour, also with the
-right password; devices that are signed in keep working. The count is kept in `data/failures.json`, so a restart
-does not reset it. To lift a lock at once, stop the server, delete that file and start it again.
+Only guessing is held back. From one address: ten wrong passwords or invitations in ten minutes, whatever the name,
+and ten wrong passwords for one account in an hour. For one account from anywhere: twenty in an hour, after which it
+waits for the rest of that hour, also with the right password, except from addresses the account was signed in from
+in the last 30 days. So strangers cannot lock its owner out at home. Devices that are signed in keep working, and a
+request with a sign-in that has ended counts for nothing. The count per account is kept in `data/failures.json`, so a
+restart does not reset it. To lift a lock at once, stop the server, delete that file and start it again.
+
+A sign-in ends after 90 days without use; of more than twenty, the one unused the longest goes. In Volumora under
+Mehr → Backup a person can change their password (the other devices are signed out) or sign out on all devices.
+
+Each guess is counted before the password is checked, so guesses sent all at once are held back the same way. An
+IPv6 address counts by its /64. Only the apps in `SNAPSHOT_APPS` get a place for snapshots, so what one account can
+store is bounded by the number of versions kept.
+
+A file the server cannot read (an empty `account.json` after a power cut, a broken `ai.json`) is an error, never
+"missing": nothing is overwritten and no one can register that name again. Look at the server log for such errors.
 
 `admin.js` writes the same files as the running server. Changing an account with it in the very moment that account
 is signing in or getting a Claude answer can lose one of the two changes; run it again if a change did not stick.
 
 ## Other apps and push
 
-`/v1/apps/<name>/snapshot` works like `/v1/snapshot`, in a place of its own, so another app of the same account can never overwrite the Volumora data. `/v1/push/key`, `/v1/push/subscribe` and `/v1/push/alarms` send timed reminders by Web Push; the server makes its key pair on first use and keeps it in `data/push.json`.
+`/v1/apps/<name>/snapshot` works like `/v1/snapshot`, in a place of its own, so another app of the same account can never overwrite the Volumora data. Only the names in `SNAPSHOT_APPS` at the top of `server.js` get a place (today `prepora`): **a new app needs its name there first.** `/v1/push/key`, `/v1/push/subscribe`, `/v1/push/unsubscribe` and `/v1/push/alarms` send timed reminders by Web Push; the server makes its key pair on first use and keeps it in `data/push.json`. A subscription belongs to the sign-in it came with: signing out, signing out everywhere, a new password or a sign-in that runs out ends the reminders on that device.

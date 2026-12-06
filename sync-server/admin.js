@@ -47,7 +47,7 @@ switch (command) {
       process.exit(1);
     }
     console.log(`New password for ${argument}: ${password}`);
-    console.log('They sign in with it in the app and can keep it or choose their own there.');
+    console.log('They sign in with it and choose their own in Volumora under Mehr → Backup → Passwort ändern.');
     break;
   }
   case 'make-admin': {

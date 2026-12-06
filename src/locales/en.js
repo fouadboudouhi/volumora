@@ -552,12 +552,24 @@ const ui = {
     'The app first tries to save what is still waiting, and tells you if that does not work. Your data stays on this device, and what is saved stays on the server. To keep using the app you have to sign in again. If another account signs in here, the data is removed from this device first.',
   'sync.offTextExpired':
     'Your sign-in has expired, so the app cannot save anything first: what was changed since the last save exists only on this device. Your data stays on this device, and what is saved stays on the server. To keep using the app you have to sign in again. If another account signs in here, the data is removed from this device first.',
+  'sync.passwordChange': 'Change password',
+  'sync.passwordCurrent': 'Current password',
+  'sync.passwordNew': 'New password',
+  'sync.passwordHint':
+    'At least 8 characters. Afterwards your other devices are signed out, Prepora too when it is on the home screen. Here you stay signed in.',
+  'sync.passwordDone': 'Password changed. Your other devices are signed out.',
+  'sync.everywhere': 'Sign out on all devices',
+  'sync.everywhereTitle': 'Sign out on all devices?',
+  'sync.everywhereText':
+    'For instance when a phone is lost. Every device with this account, this one included, has to sign in again and gets no reminders until then. The app tries to save what is still open here first.',
+  'sync.everywhereDone': 'Signed out on all devices',
   'sync.offUnsavedTitle': 'Not everything is saved',
   'sync.offUnsaved':
     'You are signed out. The app could not save everything first. What is missing is still on this device: sign in here again so the app can save it.',
   'sync.error.url': 'Please enter an address that starts with https.',
   'sync.error.network': 'The server cannot be reached right now. The app will try again later.',
   'sync.error.user': 'Username or password is wrong.',
+  'sync.error.current': 'The current password is wrong.',
   'sync.error.session': 'Your sign-in has expired. Please sign in again.',
   'sync.error.invite': 'The invitation code is invalid or already used.',
   'sync.error.taken': 'This username is already taken.',
