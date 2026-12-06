@@ -17,6 +17,7 @@ import {
 } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -498,6 +499,9 @@ export function createSyncServer({
   const failures = new Map();
   const pairFailures = new Map();
   const accountFailures = new Map();
+  // Names without an account are counted the same way, so the answers do not tell which names exist, but only in
+  // memory: made-up names must not fill the disk.
+  const ghostFailures = new Map();
   // Wrong passwords per account are also kept on disk: a restart must not hand out a fresh set of guesses.
   // Addresses stay in memory only. A list that cannot be read is started anew rather than stopping every sign-in.
   const failuresFile = join(dataDir, 'failures.json');
@@ -508,8 +512,26 @@ export function createSyncServer({
           accountFailures.set(name, { count: entry.count, at: entry.at });
     })
     .catch((err) => console.error(err));
-  const rememberFailures = () =>
-    db.exclusive('/failures', () => writeJson(failuresFile, Object.fromEntries(accountFailures))).catch(() => {});
+  // Each write holds the whole current state, so while one is running, the next only has to happen once more.
+  let writing = null;
+  let again = false;
+  const rememberFailures = () => {
+    if (writing) {
+      again = true;
+      return writing;
+    }
+    writing = (async () => {
+      do {
+        again = false;
+        await writeJson(failuresFile, Object.fromEntries(accountFailures));
+      } while (again);
+    })()
+      .catch((err) => console.error(err))
+      .finally(() => {
+        writing = null;
+      });
+    return writing;
+  };
   // What each account has on its way to Claude right now: how many requests, and what they may cost at most.
   const aiRunning = new Map();
   // Counts in a window; the map forgets old entries so it cannot grow without end.
@@ -517,6 +539,11 @@ export function createSyncServer({
     const entry = map.get(key);
     if (entry && now() - entry.at > window) map.delete(key);
     if (map.size > 10000) for (const [k, v] of map) if (now() - v.at > window) map.delete(k);
+    // Still too many: the oldest go, so a flood of addresses or names cannot use up the memory.
+    for (const k of map.keys()) {
+      if (map.size <= 10000) break;
+      map.delete(k);
+    }
     return (map.get(key)?.count || 0) >= limit;
   };
   const note = (map, key) => {
@@ -708,21 +735,22 @@ export function createSyncServer({
   // once it turned out right.
   const attempt = (ip, name, data) => {
     const pair = name && `${name} ${ip}`;
+    const perName = data ? accountFailures : ghostFailures;
     if (count(failures, ip, FAILURE_WINDOW, MAX_FAILURES)) return null;
     if (name && count(pairFailures, pair, ACCOUNT_WINDOW, MAX_PAIR_FAILURES)) return null;
-    if (name && !knows(data, ip) && count(accountFailures, name, ACCOUNT_WINDOW, MAX_ACCOUNT_FAILURES)) return null;
+    if (name && !knows(data, ip) && count(perName, name, ACCOUNT_WINDOW, MAX_ACCOUNT_FAILURES)) return null;
     note(failures, ip);
     if (name) {
       note(pairFailures, pair);
-      note(accountFailures, name);
-      rememberFailures();
+      note(perName, name);
+      if (data) rememberFailures();
     }
     return () => {
       unnote(failures, ip);
       if (!name) return;
       unnote(pairFailures, pair);
-      unnote(accountFailures, name);
-      rememberFailures();
+      unnote(perName, name);
+      if (data) rememberFailures();
     };
   };
 
@@ -763,12 +791,14 @@ export function createSyncServer({
 
       // The proxy in front (Tailscale Funnel) adds the real address last; anything before it the client could
       // have written itself.
+      const forwarded = String(req.headers['x-forwarded-for'] || '')
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .pop();
+      // Only a plain address counts; anything else (a port, brackets) is not what the proxy writes.
       const ip = addressOf(
-        String(req.headers['x-forwarded-for'] || '')
-          .split(',')
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .pop() || String(req.socket.remoteAddress)
+        forwarded && isIP(forwarded.replace(/%.*$/, '')) ? forwarded : String(req.socket.remoteAddress)
       );
       const tooMany = () => json(429, { error: 'too many attempts' });
       const bodyJson = async (limit = SMALL_BODY) => {

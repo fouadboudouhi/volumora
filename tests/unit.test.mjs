@@ -5094,3 +5094,26 @@ test('an IPv6 address counts by its /64, and an IPv4 address as itself', async (
     await s.remove();
   }
 });
+
+test('made-up names are counted in memory only, and a forwarded value that is no address is not trusted', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const s = await syncServer();
+  const login = (username, password, ip) =>
+    s.call('/login', { method: 'POST', body: { username, password }, headers: fromAddress(ip) });
+  try {
+    await s.signUp('anna');
+    for (let i = 0; i < 30; i++)
+      assert.equal((await login(`made-up-${i}`, 'x-x-x-x-x', `2001:db8:${i.toString(16)}::1`)).status, 401);
+    assert.equal((await login('anna', 'wrong-wrong', '203.0.113.9')).status, 401);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const saved = JSON.parse(await readFile(join(s.dataDir, 'failures.json'), 'utf8'));
+    assert.deepEqual(Object.keys(saved), ['anna']);
+    // A port with it: the connection's own address counts instead, so a new port is no new address.
+    for (let i = 0; i < 10; i++) await login('ghost', 'x-x-x-x-x', `198.51.100.20:${4000 + i}`);
+    assert.equal((await login('ghost', 'x-x-x-x-x', '198.51.100.20:5000')).status, 429);
+  } finally {
+    s.stop();
+    await s.remove();
+  }
+});
