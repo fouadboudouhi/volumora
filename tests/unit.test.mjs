@@ -2709,6 +2709,7 @@ async function syncServer(options = {}) {
     call,
     db,
     dataDir,
+    server,
     async signUp(username) {
       const body = { username, password: 'long-enough', invite: await db.createInvite() };
       return (await (await call('/register', { method: 'POST', body })).json()).token;
@@ -4591,5 +4592,399 @@ test('push alarms reach only their own app, readable and signed, with their own 
     server.close();
     server.closeAllConnections?.();
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+// A push service that takes every message, and the keys of a browser subscribed to it.
+async function fakePushService() {
+  const { createECDH, randomBytes } = await import('node:crypto');
+  const { createServer } = await import('node:http');
+  const received = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      received.push(req.url);
+      res.writeHead(201);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const at = `http://127.0.0.1:${server.address().port}`;
+  return {
+    received,
+    subscription: (path) => ({
+      endpoint: `${at}/${path}`,
+      keys: {
+        p256dh: createECDH('prime256v1').generateKeys().toString('base64url'),
+        auth: randomBytes(16).toString('base64url'),
+      },
+    }),
+    stop() {
+      server.close();
+      server.closeAllConnections?.();
+    },
+  };
+}
+const fromAddress = (ip) => ({ 'x-forwarded-for': ip });
+const DAY_MS = 86400000;
+
+test('a broken push subscription is refused, and one stored before stops nobody else and repeats nothing', async () => {
+  const { readFile, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const push = await fakePushService();
+  let clock = Date.UTC(2026, 11, 6, 12);
+  const s = await syncServer({ now: () => clock, pushAllowed: (url) => url.hostname === '127.0.0.1' });
+  const subscribe = (token, subscription) =>
+    s.call('/push/subscribe', { token, method: 'POST', body: { subscription } });
+  try {
+    const aaron = await s.signUp('aaron');
+    const zoe = await s.signUp('zoe');
+    const phone = push.subscription('aaron-phone');
+    // 65 bytes in the right shape, but no point on the curve.
+    const broken = {
+      endpoint: `${new URL(phone.endpoint).origin}/aaron-old`,
+      keys: { p256dh: Buffer.alloc(65, 4).toString('base64url'), auth: phone.keys.auth },
+    };
+    assert.equal((await subscribe(aaron, broken)).status, 400);
+    assert.equal((await subscribe(aaron, { ...phone, keys: { ...phone.keys, auth: 'abc' } })).status, 400);
+    assert.equal((await subscribe(aaron, phone)).status, 200);
+    assert.equal((await subscribe(zoe, push.subscription('zoe-phone'))).status, 200);
+    // One stored before keys were checked, first in the list.
+    const file = join(s.dataDir, 'users', 'aaron', 'push.json');
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    stored.subscriptions.unshift(broken);
+    await writeFile(file, JSON.stringify(stored));
+    const rest = { set: [{ id: 'rest', at: clock + 1000, title: 'Pause vorbei', body: '' }] };
+    assert.equal((await s.call('/push/alarms', { token: aaron, method: 'POST', body: rest })).status, 200);
+    assert.equal((await s.call('/push/alarms', { token: zoe, method: 'POST', body: rest })).status, 200);
+    clock += 2000;
+    for (let i = 0; i < 6; i++) await s.server.sendDueAlarms();
+    assert.deepEqual(push.received.sort(), ['/aaron-phone', '/zoe-phone'], 'each phone once, zoe too');
+    const after = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(
+      after.subscriptions.map((x) => x.endpoint),
+      [phone.endpoint],
+      'the broken one is gone'
+    );
+    assert.deepEqual(after.alarms, []);
+  } finally {
+    s.stop();
+    push.stop();
+    await s.remove();
+  }
+});
+
+test('a broken account file keeps its name, and broken lists are not overwritten', async () => {
+  const { readFile, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const s = await syncServer();
+  try {
+    await s.signUp('anna');
+    const ben = await s.signUp('ben');
+    await s.db.setAdmin('ben', true);
+    await writeFile(join(s.dataDir, 'users', 'anna', 'account.json'), '');
+    const login = await s.call('/login', {
+      method: 'POST',
+      body: { username: 'anna', password: 'long-enough' },
+    });
+    assert.equal(login.status, 500, 'an error, not "no such account"');
+    const invite = await s.db.createInvite();
+    const again = await s.call('/register', {
+      method: 'POST',
+      body: { username: 'anna', password: 'long-enough', invite },
+    });
+    assert.equal(again.status, 400);
+    assert.equal((await again.json()).error, 'taken', 'nobody else gets the name and its data');
+    assert.ok(
+      (await s.db.invites()).some((i) => i.code === invite && !i.usedBy),
+      'the invitation is still open'
+    );
+    // Claude settings that cannot be read are not replaced by the admin screen.
+    await writeFile(join(s.dataDir, 'ai.json'), '{"key":"sk-ant');
+    const put = await s.call('/admin/ai', { token: ben, method: 'PUT', body: { defaultBudget: 3 } });
+    assert.equal(put.status, 500);
+    assert.equal(await readFile(join(s.dataDir, 'ai.json'), 'utf8'), '{"key":"sk-ant');
+    // Nor is a list of invitations.
+    await writeFile(join(s.dataDir, 'invites.json'), '[{"code":');
+    await assert.rejects(s.db.createInvite());
+    assert.equal(await readFile(join(s.dataDir, 'invites.json'), 'utf8'), '[{"code":');
+  } finally {
+    s.stop();
+    await s.remove();
+  }
+});
+
+test('only the apps that exist get a place, and a place keeps at most its size', async () => {
+  const { readdir } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  let clock = Date.UTC(2026, 11, 6, 12);
+  const s = await syncServer({ now: () => clock, placeBytes: 2500 });
+  try {
+    const token = await s.signUp('anna');
+    for (const app of ['spam', 'prepora-2', 'volumora'])
+      assert.equal(
+        (await s.call(`/apps/${app}/snapshot`, { token, method: 'PUT', body: { x: 1 } })).status,
+        404
+      );
+    // About 1 kB each: two fit, the oldest go first and the newest always stays.
+    let version;
+    for (let i = 0; i < 5; i++) {
+      clock += 1000;
+      const reply = await s.call('/apps/prepora/snapshot', {
+        token,
+        method: 'PUT',
+        body: { i, pad: 'x'.repeat(1000) },
+        headers: version ? { 'if-match': `"${version}"` } : {},
+      });
+      assert.equal(reply.status, 200);
+      version = (await reply.json()).version;
+    }
+    const files = await readdir(join(s.dataDir, 'users', 'anna', 'apps', 'prepora'));
+    assert.equal(files.filter((f) => f.endsWith('.json')).length, 2);
+    assert.ok(files.includes(`${version}.json`));
+    assert.ok(!files.some((f) => f.endsWith('.tmp')), 'no half files are left behind');
+    const got = await s.call('/apps/prepora/snapshot', { token });
+    assert.equal((await got.json()).i, 4);
+  } finally {
+    s.stop();
+    await s.remove();
+  }
+});
+
+test('a phone with an ended sign-in does not lock out others behind the same address', async () => {
+  const s = await syncServer();
+  try {
+    const anna = await s.signUp('anna');
+    const ben = await s.signUp('ben');
+    await s.call('/logout', { token: ben, method: 'POST' });
+    const gym = fromAddress('198.51.100.7');
+    for (let i = 0; i < 15; i++)
+      assert.equal(
+        (
+          await s.call('/push/alarms', {
+            token: ben,
+            method: 'POST',
+            body: { cancel: ['rest'] },
+            headers: gym,
+          })
+        ).status,
+        401
+      );
+    assert.equal((await s.call('/me', { token: anna, headers: gym })).status, 200);
+    const login = await s.call('/login', {
+      method: 'POST',
+      body: { username: 'ben', password: 'long-enough' },
+      headers: gym,
+    });
+    assert.equal(login.status, 200);
+  } finally {
+    s.stop();
+    await s.remove();
+  }
+});
+
+test('strangers cannot lock an owner out, and an account of their own buys no fresh guesses', async () => {
+  let clock = Date.UTC(2026, 11, 6, 12);
+  const s = await syncServer({ now: () => clock });
+  const login = (username, password, ip) =>
+    s.call('/login', { method: 'POST', body: { username, password }, headers: fromAddress(ip) });
+  try {
+    const home = '203.0.113.5';
+    await s.signUp('anna');
+    assert.equal((await login('anna', 'long-enough', home)).status, 200);
+    const mallory = await s.signUp('mallory');
+    const attacker = '198.51.100.1';
+    for (let i = 0; i < 10; i++) assert.equal((await login('anna', `guess-${i}`, attacker)).status, 401);
+    // Her own account clears nothing, neither a request nor a sign-in.
+    assert.equal((await s.call('/me', { token: mallory, headers: fromAddress(attacker) })).status, 200);
+    assert.equal(
+      (await login('mallory', 'long-enough', attacker)).status,
+      429,
+      'the address waits for any name'
+    );
+    clock += 11 * 60 * 1000;
+    assert.equal((await login('mallory', 'long-enough', attacker)).status, 200, 'then the address is free');
+    assert.equal((await login('anna', 'guess-10', attacker)).status, 429, 'but not for anna, for an hour');
+    // Twenty wrong passwords for anna from many addresses: those she never used wait, her home does not.
+    clock += 61 * 60 * 1000;
+    for (let i = 0; i < 20; i++)
+      assert.equal((await login('anna', `guess-${i}`, `198.51.100.${10 + i}`)).status, 401);
+    assert.equal((await login('anna', 'long-enough', '198.51.100.99')).status, 429);
+    assert.equal((await login('anna', 'long-enough', home)).status, 200, 'anna at home gets in');
+  } finally {
+    s.stop();
+    await s.remove();
+  }
+});
+
+test('a sign-in ends after 90 days without use, and new ones push out the one unused the longest', async () => {
+  let clock = Date.UTC(2026, 11, 6, 12);
+  const s = await syncServer({ now: () => clock });
+  const login = async () =>
+    (
+      await (
+        await s.call('/login', { method: 'POST', body: { username: 'anna', password: 'long-enough' } })
+      ).json()
+    ).token;
+  try {
+    const phone = await s.signUp('anna');
+    const old = await login();
+    for (let day = 0; day < 100; day++) {
+      clock += DAY_MS;
+      assert.equal((await s.call('/me', { token: phone })).status, 200);
+    }
+    assert.equal((await s.call('/me', { token: old })).status, 401, 'unused for 90 days');
+    // A new sign-in every day elsewhere, while the phone is used every day as well.
+    const others = [];
+    for (let day = 0; day < 20; day++) {
+      clock += DAY_MS;
+      assert.equal((await s.call('/me', { token: phone })).status, 200);
+      clock += 3600000;
+      others.push(await login());
+    }
+    assert.equal((await s.call('/me', { token: phone })).status, 200, 'the phone in daily use stays');
+    assert.equal((await s.call('/me', { token: others[0] })).status, 401, 'the one unused the longest went');
+    assert.equal((await s.call('/me', { token: others[1] })).status, 200);
+  } finally {
+    s.stop();
+    await s.remove();
+  }
+});
+
+test('signing out ends the reminders on that device, and a lost phone can be signed out from elsewhere', async () => {
+  const push = await fakePushService();
+  let clock = Date.UTC(2026, 11, 6, 12);
+  const s = await syncServer({ now: () => clock, pushAllowed: (url) => url.hostname === '127.0.0.1' });
+  const subscribe = (token, subscription) =>
+    s.call('/push/subscribe', { token, method: 'POST', body: { subscription } });
+  const endpoints = async (name) => (await s.db.pushOf(name)).subscriptions.map((x) => x.endpoint);
+  const login = async (username) =>
+    (await (await s.call('/login', { method: 'POST', body: { username, password: 'long-enough' } })).json())
+      .token;
+  try {
+    const ipad = push.subscription('shared-ipad');
+    const anna = await s.signUp('anna');
+    const ben = await s.signUp('ben');
+    assert.equal((await subscribe(anna, ipad)).status, 200);
+    await s.call('/logout', { token: anna, method: 'POST' });
+    assert.deepEqual(await endpoints('anna'), [], 'signed out: no more of her reminders there');
+    // The iPad still on anna's list (her sign-out never reached the server), then ben signs in there.
+    const annaAgain = await login('anna');
+    assert.equal((await subscribe(annaAgain, ipad)).status, 200);
+    assert.equal((await subscribe(ben, ipad)).status, 200);
+    assert.deepEqual(await endpoints('anna'), []);
+    assert.deepEqual(await endpoints('ben'), [ipad.endpoint]);
+    assert.equal(
+      (await s.call('/push/unsubscribe', { token: ben, method: 'POST', body: { endpoint: ipad.endpoint } }))
+        .status,
+      200
+    );
+    assert.deepEqual(await endpoints('ben'), []);
+    // A lost phone: every device signed out from the laptop.
+    const phone = push.subscription('anna-phone');
+    assert.equal((await subscribe(annaAgain, phone)).status, 200);
+    const laptop = await login('anna');
+    assert.equal((await s.call('/logout-all', { token: laptop, method: 'POST' })).status, 200);
+    assert.equal((await s.call('/me', { token: annaAgain })).status, 401);
+    assert.equal((await s.call('/me', { token: laptop })).status, 401);
+    assert.deepEqual(await endpoints('anna'), []);
+    // A device whose sign-in ran out gets no reminder either.
+    const once = await login('anna');
+    assert.equal((await subscribe(once, phone)).status, 200);
+    clock += 91 * DAY_MS;
+    const now = await login('anna');
+    const rest = { set: [{ id: 'rest', at: clock + 1000, title: 'Pause vorbei', body: '' }] };
+    assert.equal((await s.call('/push/alarms', { token: now, method: 'POST', body: rest })).status, 200);
+    clock += 2000;
+    await s.server.sendDueAlarms();
+    assert.deepEqual(push.received, []);
+    assert.deepEqual(await endpoints('anna'), []);
+  } finally {
+    s.stop();
+    push.stop();
+    await s.remove();
+  }
+});
+
+test('a password of one’s own needs the current one and signs out the other devices', async () => {
+  const s = await syncServer();
+  const login = (password, headers) =>
+    s.call('/login', { method: 'POST', body: { username: 'anna', password }, headers });
+  try {
+    const here = await s.signUp('anna');
+    const there = (await (await login('long-enough')).json()).token;
+    const change = (body, headers) => s.call('/password', { token: here, method: 'POST', body, headers });
+    assert.equal((await change({ password: 'wrong-one', newPassword: 'brand-new-one' })).status, 401);
+    assert.equal((await change({ password: 'long-enough', newPassword: 'short' })).status, 400);
+    assert.equal((await change({ password: 'long-enough', newPassword: 'brand-new-one' })).status, 200);
+    assert.equal((await s.call('/me', { token: here })).status, 200, 'this device stays in');
+    assert.equal((await s.call('/me', { token: there })).status, 401, 'the other one is out');
+    assert.equal((await login('long-enough')).status, 401);
+    assert.equal((await login('brand-new-one')).status, 200);
+    // Guessing the current password with a stolen sign-in is held back like a sign-in.
+    const away = fromAddress('198.51.100.3');
+    for (let i = 0; i < 10; i++)
+      assert.equal((await change({ password: `guess-${i}`, newPassword: 'mine-now-1' }, away)).status, 401);
+    assert.equal((await change({ password: 'brand-new-one', newPassword: 'mine-now-1' }, away)).status, 429);
+  } finally {
+    s.stop();
+    await s.remove();
+  }
+});
+
+test('a name that does not exist is checked like one that does', async () => {
+  const { passwordMatches } = await import('../sync-server/server.js');
+  assert.equal(await passwordMatches('anything', undefined), false);
+  assert.equal(await passwordMatches('anything', 'no-colon'), false);
+  assert.equal(await passwordMatches('', `${'0'.repeat(32)}:${'0'.repeat(128)}`), false);
+});
+
+test('the app changes the password and signs out every device, and only signs out here once the server did', async () => {
+  let clock = Date.UTC(2026, 11, 6, 8);
+  const s = await syncServer({ now: () => (clock += 1000) });
+  const app = await appDevices();
+  const { sync, st } = app;
+  const url = s.base.slice(0, -3);
+  const online = globalThis.fetch;
+  try {
+    await sync.joinAccount(await sync.register(url, 'anna', 'long-enough', await s.db.createInvite()));
+    await app.setUp();
+    const laptop = (
+      await (
+        await s.call('/login', { method: 'POST', body: { username: 'anna', password: 'long-enough' } })
+      ).json()
+    ).token;
+    await assert.rejects(sync.changePassword('wrong-one', 'brand-new-one'), { code: 'current' });
+    await sync.changePassword('long-enough', 'brand-new-one');
+    assert.equal((await s.call('/me', { token: laptop })).status, 401, 'the other device is out');
+    assert.equal((await s.call('/me', { token: sync.syncConfig().token })).status, 200, 'this one stays in');
+    // Without a connection nothing changes, here or anywhere.
+    const phone = (
+      await (
+        await s.call('/login', { method: 'POST', body: { username: 'anna', password: 'brand-new-one' } })
+      ).json()
+    ).token;
+    globalThis.fetch = () => Promise.reject(new TypeError('offline'));
+    await assert.rejects(sync.signOut({ everywhere: true }), { code: 'network' });
+    globalThis.fetch = online;
+    assert.ok(sync.isSignedIn());
+    st.saveHistory([workoutOn('a1', '2026-12-01')]);
+    // With one, what was waiting goes up first, then every device is out.
+    assert.equal(await sync.signOut({ everywhere: true }), true);
+    assert.equal(sync.isSignedIn(), false);
+    assert.equal((await s.call('/me', { token: phone })).status, 401);
+    assert.deepEqual(
+      (await storedFor(s, 'anna')).data.backup.history.map((h) => h.id),
+      ['a1']
+    );
+    for (const dict of [de, en]) {
+      assert.match(dict['sync.everywhereText'], /auch dieses|this one included/);
+      assert.match(dict['sync.passwordHint'], /dieses bleibt angemeldet|this one stays signed in/);
+    }
+  } finally {
+    globalThis.fetch = online;
+    app.done();
+    s.stop();
+    await s.remove();
   }
 });

@@ -13,11 +13,13 @@ const REST_TTL = 120;
 
 export const pushSupported = () =>
   'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
-// Bound to the account it was set up for: another sign-in on this device needs its own subscription.
+// Bound to the account it was set up for: another sign-in on this device needs its own subscription. A sign-in that
+// has ended sends nothing: the server would only refuse it.
 export const pushOn = () =>
   pushSupported() &&
   Notification.permission === 'granted' &&
   isSignedIn() &&
+  syncConfig()?.problem !== 'session' &&
   read(KEY, null)?.user === syncConfig()?.username;
 
 const bytes = (text) => {
@@ -54,7 +56,29 @@ export async function enablePush() {
 
 export function disablePush() {
   scheduleRest(0);
-  localStorage.removeItem(KEY);
+  forgetPush();
+}
+export const forgetPush = () => localStorage.removeItem(KEY);
+
+// Before signing out: this device gets no more reminders of the account. The server also drops them with the
+// sign-out; this covers a subscription from before it knew which sign-in it belongs to. Never holds up the sign-out.
+export async function pushOff() {
+  const config = syncConfig();
+  try {
+    const registration = pushSupported() ? await navigator.serviceWorker.getRegistration() : null;
+    const subscription = await registration?.pushManager.getSubscription();
+    if (subscription && config?.token && config.problem !== 'session')
+      await Promise.race([
+        call(config, '/v1/push/unsubscribe', {
+          method: 'POST',
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        }),
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]);
+  } catch {
+    // Without a connection the server drops it with the sign-out, or when the sign-in runs out.
+  }
+  forgetPush();
 }
 
 // One alarm per app: the next rest replaces it, 0 takes it back. Returns false when push is not set up.

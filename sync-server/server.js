@@ -11,22 +11,35 @@ import {
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
-  scryptSync,
+  scrypt,
   sign,
   timingSafeEqual,
 } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 
 const KEEP_LATEST = 20;
 const KEEP_DAILY_DAYS = 60;
+// Each place keeps at most this much in all; the oldest versions go first, the newest always stays.
+const PLACE_BYTES = 500 * 1024 * 1024;
+// Wrong passwords and invitations from one address, whatever the name.
 const MAX_FAILURES = 10;
 const FAILURE_WINDOW = 10 * 60 * 1000;
-// Wrong passwords for one account, from anywhere: enough for typos, too few to guess.
+// Wrong passwords for one account from one address.
+const MAX_PAIR_FAILURES = 10;
+// Wrong passwords for one account, from anywhere: enough for typos, too few to guess. An address the account was
+// signed in from lately is not held back by this, so strangers cannot lock its owner out.
 const MAX_ACCOUNT_FAILURES = 20;
 const ACCOUNT_WINDOW = 60 * 60 * 1000;
 const DAY = 86400000;
+// A sign-in that was not used for this long ends by itself; the 21st one pushes out the one unused the longest.
+const SESSION_IDLE = 90 * DAY;
+const MAX_SESSIONS = 20;
+// How long an address counts as one the account was signed in from, and how many are kept.
+const ADDRESS_DAYS = 30;
+const MAX_ADDRESSES = 20;
 const USERNAME = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const MIN_PASSWORD = 8;
 const VERSION = /^\d{13}-[0-9a-f]{8}$/;
@@ -61,8 +74,10 @@ const AI_BODY = 8 * 1024 * 1024;
 // How much a stranger may still send once the answer is out (it is dropped) before the connection is cut.
 const UNREAD_BYTES = 1024 * 1024;
 const DEFAULT_BUDGET = 5;
-// Other apps of the same person get their own place, so they can never overwrite each other's data.
+// Other apps of the same person get their own place, so they can never overwrite each other's data. Only the apps
+// that exist get one: a made-up name must not open a new place on the disk.
 const APP_NAME = /^[a-z][a-z0-9-]{1,30}$/;
+const SNAPSHOT_APPS = new Set(['prepora']);
 const MAX_SUBSCRIPTIONS = 10;
 const MAX_ALARMS = 200;
 const MAX_ALARM_DAYS = 60;
@@ -189,25 +204,82 @@ const asBudget = (value) => {
 };
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
-const hashPassword = (password, salt = randomBytes(16).toString('hex')) =>
-  `${salt}:${scryptSync(password, salt, 64).toString('hex')}`;
-const passwordMatches = (password, stored) => {
-  const [salt, hash] = String(stored).split(':');
-  if (!salt || !hash) return false;
-  return timingSafeEqual(Buffer.from(hash, 'hex'), scryptSync(password, salt, 64));
+// scrypt runs beside the server, not in its way: one check takes a while, and nobody else should wait for it.
+const scryptAsync = promisify(scrypt);
+const hashPassword = async (password, salt = randomBytes(16).toString('hex')) =>
+  `${salt}:${(await scryptAsync(String(password), salt, 64)).toString('hex')}`;
+// A name that does not exist is checked against this, so the answer takes as long as for one that does and does
+// not tell which names are taken.
+const NO_ACCOUNT = `${'0'.repeat(32)}:${'0'.repeat(128)}`;
+export const passwordMatches = async (password, stored) => {
+  const [salt, hash] = String(stored || NO_ACCOUNT).split(':');
+  const valid = !!salt && /^[0-9a-f]{128}$/.test(hash || '');
+  const computed = await scryptAsync(String(password), valid ? salt : NO_ACCOUNT.split(':')[0], 64);
+  return valid && stored !== NO_ACCOUNT && timingSafeEqual(Buffer.from(hash, 'hex'), computed);
 };
+// A file that is missing is empty; one that cannot be read is an error. Taking a broken account file for a missing
+// one would let a stranger register the name and read its data, and a broken list of invitations or Claude
+// settings would be overwritten with an empty one.
+const unreadable = (file, cause) =>
+  Object.assign(new Error(`cannot read ${file}`), { code: 'EUNREADABLE', cause });
 const readJson = async (file, fallback) => {
+  let text;
   try {
-    return JSON.parse(await readFile(file, 'utf8'));
-  } catch {
-    return fallback;
+    text = await readFile(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return fallback;
+    throw unreadable(file, err);
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw unreadable(file, err);
   }
 };
-// Written whole and renamed into place, so a crash never leaves a half file.
-async function writeJson(file, value) {
+// Written whole, forced onto the disk and renamed into place, so neither a crash nor a power cut leaves a half or
+// empty file behind.
+async function writeDurable(file, data) {
   const temporary = `${file}.${randomBytes(4).toString('hex')}.tmp`;
-  await writeFile(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
-  await rename(temporary, file);
+  try {
+    const handle = await open(temporary, 'w', 0o600);
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, file);
+  } catch (err) {
+    await rm(temporary, { force: true });
+    throw err;
+  }
+  // The new name is only safe on the disk once the folder is written too.
+  const folder = await open(dirname(file), 'r').catch(() => null);
+  if (!folder) return;
+  try {
+    await folder.sync();
+  } catch {
+    // Some systems cannot sync a folder; the file itself is on the disk.
+  } finally {
+    await folder.close().catch(() => {});
+  }
+}
+const writeJson = (file, value) => writeDurable(file, JSON.stringify(value, null, 2));
+
+// A push subscription the server can encrypt for: a point on the P-256 curve and a 16-byte secret. One that is not
+// would make every message to it fail.
+export function validPushKeys(keys) {
+  try {
+    const browser = Buffer.from(String(keys?.p256dh ?? ''), 'base64url');
+    const secret = Buffer.from(String(keys?.auth ?? ''), 'base64url');
+    if (browser.length !== 65 || browser[0] !== 4 || secret.length !== 16) return false;
+    const ecdh = createECDH('prime256v1');
+    ecdh.generateKeys();
+    ecdh.computeSecret(browser);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // What the admin script and the server share: accounts and invitations on disk.
@@ -246,6 +318,8 @@ export function store(dataDir) {
     await mkdir(dataDir, { recursive: true });
     await writeJson(invitesFile, list);
   };
+  const pushFile = (name) => join(usersDir, name, 'push.json');
+  const pushOf = async (name) => ({ subscriptions: [], alarms: [], ...(await readJson(pushFile(name), {})) });
   return {
     dataDir,
     usersDir,
@@ -255,8 +329,18 @@ export function store(dataDir) {
     update,
     snapshotsDir: (name) => join(usersDir, name, 'snapshots'),
     appDir: (name, app) => join(usersDir, name, 'apps', app),
-    pushOf: async (name) => ({ subscriptions: [], alarms: [], ...(await readJson(join(usersDir, name, 'push.json'), {})) }),
-    savePush: (name, data) => writeJson(join(usersDir, name, 'push.json'), data),
+    pushOf,
+    // Like `update`, for the reminders and devices of an account. `change` returns what to write, or nothing to
+    // leave the file as it is.
+    updatePush: (name, change) =>
+      exclusive(`/push/${name}`, async () => {
+        const push = await pushOf(name);
+        const next = change(push);
+        if (!next) return push;
+        await mkdir(join(usersDir, name), { recursive: true });
+        await writeJson(pushFile(name), next);
+        return next;
+      }),
     // The server's own key pair for Web Push, made once. Push services only need the public half.
     async pushKeys() {
       const file = join(dataDir, 'push.json');
@@ -307,17 +391,29 @@ export function store(dataDir) {
         const list = await invites();
         const found = list.find((i) => i.code === String(invite).trim().toLowerCase() && !i.usedBy);
         if (!found) return { error: 'invite' };
-        if (await account(name)) return { error: 'taken' };
+        // A folder without a readable account is still someone's: their data must not go to a newcomer.
+        const exists = await stat(join(usersDir, name)).then(
+          () => true,
+          () => false
+        );
+        if (exists || (await account(name))) return { error: 'taken' };
+        const hashed = await hashPassword(password);
         found.usedBy = name;
         found.usedAt = new Date().toISOString();
         await saveInvites(list);
-        await saveAccount(name, { password: hashPassword(password), createdAt: found.usedAt, sessions: [] });
+        await saveAccount(name, { password: hashed, createdAt: found.usedAt, sessions: [] });
         return { ok: true };
       });
     },
-    // Every device has to sign in again with the new password.
-    setPassword: async (name, password) =>
-      !!(await update(name, (data) => ({ ...data, password: hashPassword(password), sessions: [] }))),
+    // Every device has to sign in again with the new password, except the one given by `keep` (a session hash).
+    setPassword: async (name, password, keep = null) => {
+      const hash = await hashPassword(password);
+      return !!(await update(name, (data) => ({
+        ...data,
+        password: hash,
+        sessions: (data.sessions || []).filter((s) => keep && s.hash === keep),
+      })));
+    },
   };
 }
 
@@ -357,6 +453,7 @@ export function createSyncServer({
   now = Date.now,
   anthropicUrl = ANTHROPIC,
   pushAllowed = isPushService,
+  placeBytes = PLACE_BYTES,
 }) {
   const db = store(dataDir);
 
@@ -384,16 +481,20 @@ export function createSyncServer({
       month: monthKey(now()),
     };
   };
+  // Wrong passwords and invitations per address, per account and address, and per account.
   const failures = new Map();
+  const pairFailures = new Map();
   const accountFailures = new Map();
   // Wrong passwords per account are also kept on disk: a restart must not hand out a fresh set of guesses.
-  // Addresses stay in memory only.
+  // Addresses stay in memory only. A list that cannot be read is started anew rather than stopping every sign-in.
   const failuresFile = join(dataDir, 'failures.json');
-  const ready = readJson(failuresFile, {}).then((saved) => {
-    for (const [name, entry] of Object.entries(saved && typeof saved === 'object' ? saved : {}))
-      if (USERNAME.test(name) && Number.isFinite(entry?.count) && Number.isFinite(entry?.at))
-        accountFailures.set(name, { count: entry.count, at: entry.at });
-  });
+  const ready = readJson(failuresFile, {})
+    .then((saved) => {
+      for (const [name, entry] of Object.entries(saved && typeof saved === 'object' ? saved : {}))
+        if (USERNAME.test(name) && Number.isFinite(entry?.count) && Number.isFinite(entry?.at))
+          accountFailures.set(name, { count: entry.count, at: entry.at });
+    })
+    .catch((err) => console.error(err));
   const rememberFailures = () =>
     db.exclusive('/failures', () => writeJson(failuresFile, Object.fromEntries(accountFailures))).catch(() => {});
   // What each account has on its way to Claude right now: how many requests, and what they may cost at most.
@@ -417,7 +518,8 @@ export function createSyncServer({
       .filter((version) => VERSION.test(version))
       .sort();
 
-  // Newest ones, plus the last one of each recent day.
+  // Newest ones, plus the last one of each recent day; and never more than PLACE_BYTES in all, so one account
+  // cannot fill the disk. The newest version always stays, whatever its size.
   async function prune(name, dir = db.snapshotsDir(name)) {
     const all = await versions(name, dir);
     const keep = new Set(all.slice(-KEEP_LATEST));
@@ -430,6 +532,13 @@ export function createSyncServer({
     await Promise.all(
       all.filter((v) => !keep.has(v)).map((v) => rm(join(dir, `${v}.json`), { force: true }))
     );
+    const kept = all.filter((v) => keep.has(v));
+    const sizes = await Promise.all(kept.map((v) => stat(join(dir, `${v}.json`)).then((s) => s.size, () => 0)));
+    let total = sizes.reduce((sum, size) => sum + size, 0);
+    for (let i = 0; i < kept.length - 1 && total > placeBytes; i++) {
+      await rm(join(dir, `${kept[i]}.json`), { force: true });
+      total -= sizes[i];
+    }
   }
 
   // A body over its limit is never kept in memory. A small one is refused as soon as that is clear. A large upload
@@ -457,6 +566,21 @@ export function createSyncServer({
       req.on('error', reject);
     });
 
+  // A sign-in counts from its last use; one from before that was noted counts from when it was made.
+  const lastUse = (entry) => Date.parse(entry.used ?? entry.at) || 0;
+  const live = (entry) => now() - lastUse(entry) <= SESSION_IDLE;
+  // The addresses an account was signed in from lately, kept as a short hash. Strangers cannot lock its owner out
+  // from these (see MAX_ACCOUNT_FAILURES).
+  const addressKey = (ip) => sha256(`address:${ip}`).slice(0, 16);
+  const knows = (data, ip) => now() - (Number(data?.addresses?.[addressKey(ip)]) || 0) <= ADDRESS_DAYS * DAY;
+  const withAddress = (addresses, ip) =>
+    Object.fromEntries(
+      Object.entries({ ...(addresses || {}), [addressKey(ip)]: now() })
+        .filter(([, at]) => now() - Number(at) <= ADDRESS_DAYS * DAY)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MAX_ADDRESSES)
+    );
+
   // `name.secret`: the name may hold dots itself, the secret never does, so the last dot is the one that divides.
   const session = async (token) => {
     const cut = token ? token.lastIndexOf('.') : -1;
@@ -465,27 +589,69 @@ export function createSyncServer({
     if (!USERNAME.test(name)) return null;
     const data = await db.account(name);
     const hash = sha256(token.slice(cut + 1));
-    return data?.sessions?.some((s) => s.hash === hash) ? { name, data, hash } : null;
+    const entry = data?.sessions?.find((s) => s.hash === hash);
+    return entry && live(entry) ? { name, data, hash, entry } : null;
   };
-  const openSession = async (name) => {
+  // Notes when a sign-in was used and from where, at most once a day for each, so not every request writes.
+  const touch = async ({ name, data, hash, entry }, ip) => {
+    const stale = now() - lastUse(entry) > DAY;
+    const fresh = now() - (Number(data.addresses?.[addressKey(ip)]) || 0) <= DAY;
+    if (!stale && fresh) return;
+    await db.update(name, (current) => ({
+      ...current,
+      sessions: (current.sessions || []).map((s) => (s.hash === hash ? { ...s, used: new Date(now()).toISOString() } : s)),
+      addresses: withAddress(current.addresses, ip),
+    }));
+  };
+  // Sign-ins no longer used go first; a 21st pushes out the one unused the longest, never the one in daily use.
+  const openSession = async (name, ip) => {
     const secret = randomBytes(32).toString('hex');
-    const entry = { hash: sha256(secret), at: new Date(now()).toISOString() };
-    await db.update(name, (data) => ({ ...data, sessions: [...(data.sessions || []), entry].slice(-20) }));
+    const at = new Date(now()).toISOString();
+    const entry = { hash: sha256(secret), at, used: at };
+    await db.update(name, (data) => ({
+      ...data,
+      sessions: [...(data.sessions || []).filter(live), entry]
+        .sort((a, b) => lastUse(a) - lastUse(b))
+        .slice(-MAX_SESSIONS),
+      addresses: withAddress(data.addresses, ip),
+    }));
     return `${name}.${secret}`;
   };
 
-  // Hands out every alarm that is due. Taken off the list first, so a crash can lose a reminder but never repeat it.
+  // Hands out every alarm that is due. One account or one device that fails stops nobody else.
   async function sendDueAlarms() {
     const keys = await db.pushKeys();
     for (const name of await db.users()) {
-      const push = await db.pushOf(name);
-      const due = push.alarms.filter((alarm) => alarm.at <= now());
-      if (!due.length) continue;
-      push.alarms = push.alarms.filter((alarm) => alarm.at > now());
-      const gone = new Set();
-      for (const alarm of due) {
-        for (const subscription of push.subscriptions.filter((s) => sameApp(s, alarm))) {
-          const response = await fetch(subscription.endpoint, {
+      try {
+        await sendDueFor(name, keys);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+  }
+  async function sendDueFor(name, keys) {
+    // Taken off the list and written down before anything goes out, so a failure can lose a reminder but never
+    // repeat it.
+    let due = [];
+    const push = await db.updatePush(name, (current) => {
+      due = current.alarms.filter((alarm) => alarm.at <= now());
+      return due.length ? { ...current, alarms: current.alarms.filter((alarm) => alarm.at > now()) } : null;
+    });
+    if (!due.length) return;
+    const account = await db.account(name);
+    const signedIn = new Set((account?.sessions || []).filter(live).map((s) => s.hash));
+    const gone = new Set();
+    for (const alarm of due) {
+      for (const subscription of push.subscriptions.filter((s) => sameApp(s, alarm))) {
+        if (gone.has(subscription.endpoint)) continue;
+        // A device whose sign-in ended gets nothing more of this account.
+        if (subscription.session && !signedIn.has(subscription.session)) {
+          gone.add(subscription.endpoint);
+          continue;
+        }
+        let request;
+        try {
+          request = {
             method: 'POST',
             headers: {
               authorization: vapidHeader(keys, subscription.endpoint, now()),
@@ -496,18 +662,40 @@ export function createSyncServer({
             },
             body: encryptPush(subscription, JSON.stringify({ title: alarm.title, body: alarm.body, id: alarm.id })),
             signal: AbortSignal.timeout(15000),
-          }).catch(() => null);
-          if (response?.status === 404 || response?.status === 410) gone.add(subscription.endpoint);
+          };
+        } catch {
+          // Keys nothing can be encrypted for (stored before they were checked): this device can never be reached.
+          gone.add(subscription.endpoint);
+          continue;
         }
+        const response = await fetch(subscription.endpoint, request).catch(() => null);
+        if (response?.status === 404 || response?.status === 410) gone.add(subscription.endpoint);
       }
-      // Read again: the app may have changed the list while the messages went out.
-      const latest = await db.pushOf(name);
-      await db.savePush(name, {
-        alarms: latest.alarms.filter((alarm) => alarm.at > now()),
-        subscriptions: latest.subscriptions.filter((s) => !gone.has(s.endpoint)),
-      });
     }
+    if (gone.size) await dropSubscriptions(name, (s) => gone.has(s.endpoint));
   }
+  const dropSubscriptions = (name, matches) =>
+    db.updatePush(name, (current) =>
+      current.subscriptions.some(matches)
+        ? { ...current, subscriptions: current.subscriptions.filter((s) => !matches(s)) }
+        : null
+    );
+
+  // Whether a sign-in from this address has to wait: the limit for the address, and with an account the limits for
+  // that account from this address and from anywhere.
+  const held = (ip, name, data) => {
+    if (count(failures, ip, FAILURE_WINDOW, MAX_FAILURES)) return true;
+    if (!data) return false;
+    if (count(pairFailures, `${name} ${ip}`, ACCOUNT_WINDOW, MAX_PAIR_FAILURES)) return true;
+    return !knows(data, ip) && count(accountFailures, name, ACCOUNT_WINDOW, MAX_ACCOUNT_FAILURES);
+  };
+  const wrongPassword = async (ip, name) => {
+    note(failures, ip);
+    if (!name) return;
+    note(pairFailures, `${name} ${ip}`);
+    note(accountFailures, name);
+    await rememberFailures();
+  };
 
   const server = createServer(async (req, res) => {
     const origin = req.headers.origin;
@@ -552,47 +740,47 @@ export function createSyncServer({
           .map((part) => part.trim())
           .filter(Boolean)
           .pop() || String(req.socket.remoteAddress);
-      if (count(failures, ip, FAILURE_WINDOW, MAX_FAILURES)) return json(429, { error: 'too many attempts' });
-      const failure = (status, error) => {
-        note(failures, ip);
-        return json(status, { error });
-      };
+      const tooMany = () => json(429, { error: 'too many attempts' });
       const bodyJson = async (limit = SMALL_BODY) => {
         const value = JSON.parse((await readBody(req, Math.min(limit, maxBytes))).toString('utf8') || '{}');
         return value && typeof value === 'object' ? value : {};
       };
       await ready;
 
+      // Only guessing is held back: wrong passwords and invitations. A request with a sign-in that has ended is
+      // no guess (a sign-in cannot be guessed), so it never locks out others behind the same address. A success
+      // clears nothing either: whoever has an account of their own must not buy fresh guesses with it.
       if (req.method === 'POST' && pathname === '/v1/register') {
+        if (held(ip, null, null)) return tooMany();
         const { username, password, invite } = await bodyJson();
         const name = String(username ?? '').trim().toLowerCase();
         const result = await db.register(name, String(password ?? ''), invite ?? '');
-        if (result.error) return failure(result.error === 'invite' ? 403 : 400, result.error);
-        failures.delete(ip);
-        return json(200, { token: await openSession(name) });
+        if (result.error) {
+          await wrongPassword(ip, null);
+          return json(result.error === 'invite' ? 403 : 400, { error: result.error });
+        }
+        return json(200, { token: await openSession(name, ip) });
       }
       if (req.method === 'POST' && pathname === '/v1/login') {
+        if (held(ip, null, null)) return tooMany();
         const { username, password } = await bodyJson();
         const name = String(username ?? '').trim().toLowerCase();
         const data = USERNAME.test(name) ? await db.account(name) : null;
-        if (data && count(accountFailures, name, ACCOUNT_WINDOW, MAX_ACCOUNT_FAILURES))
-          return json(429, { error: 'too many attempts' });
-        if (!data || !passwordMatches(String(password ?? ''), data.password)) {
-          if (data) {
-            note(accountFailures, name);
-            await rememberFailures();
-          }
-          return failure(401, 'user');
+        if (held(ip, name, data)) return tooMany();
+        // Checked for a name that does not exist as well, so the answer's timing does not tell.
+        const right = await passwordMatches(String(password ?? ''), data?.password);
+        if (!data || !right) {
+          await wrongPassword(ip, data ? name : null);
+          return json(401, { error: 'user' });
         }
-        failures.delete(ip);
-        if (accountFailures.delete(name)) await rememberFailures();
-        return json(200, { token: await openSession(name) });
+        pairFailures.delete(`${name} ${ip}`);
+        return json(200, { token: await openSession(name, ip) });
       }
 
       const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
       const who = await session(token);
-      if (!who) return failure(401, 'session');
-      failures.delete(ip);
+      if (!who) return json(401, { error: 'session' });
+      await touch(who, ip).catch((err) => console.error(err));
       unreadLimit = maxBytes;
       const { name } = who;
       if (req.method === 'GET' && pathname === '/v1/me')
@@ -743,11 +931,34 @@ export function createSyncServer({
         }
         return json(404, { error: 'not found' });
       }
+      // Signing out ends this device's sign-in, and its reminders for this account with it.
       if (req.method === 'POST' && pathname === '/v1/logout') {
         await db.update(name, (data) => ({
           ...data,
           sessions: (data.sessions || []).filter((s) => s.hash !== who.hash),
         }));
+        await dropSubscriptions(name, (s) => s.session === who.hash);
+        return json(200, { ok: true });
+      }
+      // For a lost phone: every device of the account is signed out and gets no more reminders.
+      if (req.method === 'POST' && pathname === '/v1/logout-all') {
+        await db.update(name, (data) => ({ ...data, sessions: [] }));
+        await dropSubscriptions(name, () => true);
+        return json(200, { ok: true });
+      }
+      // A password of one's own, for instance after the admin set a new one. The current one has to be given, and
+      // guessing it is held back like a sign-in. Every other device is signed out.
+      if (req.method === 'POST' && pathname === '/v1/password') {
+        if (held(ip, name, who.data)) return tooMany();
+        const { password, newPassword } = await bodyJson();
+        const data = await db.account(name);
+        if (!(await passwordMatches(String(password ?? ''), data?.password))) {
+          await wrongPassword(ip, name);
+          return json(401, { error: 'user' });
+        }
+        if (String(newPassword ?? '').length < MIN_PASSWORD) return json(400, { error: 'password' });
+        await db.setPassword(name, String(newPassword), who.hash);
+        await dropSubscriptions(name, (s) => s.session && s.session !== who.hash);
         return json(200, { ok: true });
       }
 
@@ -763,14 +974,29 @@ export function createSyncServer({
         } catch {
           // Stays null and is refused below.
         }
-        if (!url || !pushAllowed(url) || !keys?.p256dh || !keys?.auth || app === null)
+        if (!url || !pushAllowed(url) || !validPushKeys(keys) || app === null)
           return json(400, { error: 'subscription' });
-        const push = await db.pushOf(name);
-        push.subscriptions = [
-          ...push.subscriptions.filter((s) => s.endpoint !== endpoint),
-          { endpoint, keys: { p256dh: String(keys.p256dh), auth: String(keys.auth) }, ...(app ? { app } : {}) },
-        ].slice(-MAX_SUBSCRIPTIONS);
-        await db.savePush(name, push);
+        // Bound to this sign-in: when it ends, so do the reminders on this device.
+        const entry = {
+          endpoint,
+          keys: { p256dh: String(keys.p256dh), auth: String(keys.auth) },
+          ...(app ? { app } : {}),
+          session: who.hash,
+        };
+        await db.updatePush(name, (push) => ({
+          ...push,
+          subscriptions: [...push.subscriptions.filter((s) => s.endpoint !== endpoint), entry].slice(
+            -MAX_SUBSCRIPTIONS
+          ),
+        }));
+        // The same browser under another account before: it belongs to this one now, and gets nothing of the other.
+        for (const other of await db.users())
+          if (other !== name) await dropSubscriptions(other, (s) => s.endpoint === endpoint);
+        return json(200, { ok: true });
+      }
+      if (req.method === 'POST' && pathname === '/v1/push/unsubscribe') {
+        const { endpoint } = await bodyJson();
+        await dropSubscriptions(name, (s) => s.endpoint === String(endpoint ?? ''));
         return json(200, { ok: true });
       }
       if (req.method === 'POST' && pathname === '/v1/push/alarms') {
@@ -791,16 +1017,18 @@ export function createSyncServer({
         if (clean.some((alarm) => !alarm.id || !Number.isFinite(alarm.at) || alarm.at > now() + MAX_ALARM_DAYS * DAY))
           return json(400, { error: 'alarms' });
         const remove = new Set([...cancel.map(String), ...clean.map((alarm) => alarm.id)]);
-        const push = await db.pushOf(name);
-        push.alarms = [...push.alarms.filter((alarm) => (alarm.app || '') !== app || !remove.has(alarm.id)), ...clean];
-        if (push.alarms.length > MAX_ALARMS) return json(400, { error: 'alarms' });
-        await db.savePush(name, push);
-        return json(200, { ok: true });
+        let overLimit = false;
+        await db.updatePush(name, (push) => {
+          const alarms = [...push.alarms.filter((alarm) => (alarm.app || '') !== app || !remove.has(alarm.id)), ...clean];
+          overLimit = alarms.length > MAX_ALARMS;
+          return overLimit ? null : { ...push, alarms };
+        });
+        return overLimit ? json(400, { error: 'alarms' }) : json(200, { ok: true });
       }
 
       // Without an app name this is the Volumora data, as it always was.
       const place = pathname.match(/^\/v1\/apps\/([^/]+)\/snapshot$/);
-      if (place && !APP_NAME.test(place[1])) return json(404, { error: 'not found' });
+      if (place && !SNAPSHOT_APPS.has(place[1])) return json(404, { error: 'not found' });
       const dir = place ? db.appDir(name, place[1]) : db.snapshotsDir(name);
       const all = await versions(name, dir);
       const latest = all.at(-1);
@@ -816,9 +1044,7 @@ export function createSyncServer({
         JSON.parse(body.toString('utf8'));
         const version = `${String(now()).padStart(13, '0')}-${sha256(body).slice(0, 8)}`;
         await mkdir(dir, { recursive: true });
-        const temporary = join(db.dataDir, `${name}-${version}.tmp`);
-        await writeFile(temporary, body, { mode: 0o600 });
-        await rename(temporary, file(version));
+        await writeDurable(file(version), body);
         await prune(name, dir);
         return json(200, { version }, { etag: `"${version}"` });
       }
@@ -832,9 +1058,8 @@ export function createSyncServer({
         const body = await readBody(req, maxBytes, true);
         JSON.parse(body.toString('utf8'));
         const version = `${String(now()).padStart(13, '0')}-${sha256(body).slice(0, 8)}`;
-        const temporary = join(db.dataDir, `${name}-${version}.tmp`);
-        await writeFile(temporary, body, { mode: 0o600 });
-        await rename(temporary, file(version));
+        await mkdir(dir, { recursive: true });
+        await writeDurable(file(version), body);
         await prune(name);
         return json(200, { version }, { etag: `"${version}"` });
       }
